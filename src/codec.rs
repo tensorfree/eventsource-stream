@@ -40,6 +40,9 @@ impl From<FromUtf8Error> for SseCodecError {
 pub struct SseCodec {
     /// If true, the next LF should be discarded (part of a CRLF sequence)
     next_is_lf_after_cr: bool,
+    /// Position up to which we've already scanned for line endings.
+    /// This avoids re-scanning the same bytes on each decode call.
+    scanned_up_to: usize,
 }
 
 impl SseCodec {
@@ -62,15 +65,16 @@ impl Decoder for SseCodec {
             self.next_is_lf_after_cr = false;
             if src[0] == b'\n' {
                 let _ = src.split_to(1);
+                self.scanned_up_to = 0;
                 if src.is_empty() {
                     return Ok(None);
                 }
             }
         }
 
-        // Find the next CR or LF
+        // Find the next CR or LF, starting from where we left off
         let mut line_end = None;
-        for (i, &byte) in src.iter().enumerate() {
+        for (i, &byte) in src.iter().enumerate().skip(self.scanned_up_to) {
             if byte == b'\r' || byte == b'\n' {
                 line_end = Some(i);
                 break;
@@ -86,6 +90,9 @@ impl Decoder for SseCodec {
 
                 // Consume the line ending character
                 let _ = src.split_to(1);
+
+                // Reset scan position since we consumed data
+                self.scanned_up_to = 0;
 
                 // If it was CR, check if next is LF (CRLF sequence)
                 if is_cr {
@@ -103,7 +110,8 @@ impl Decoder for SseCodec {
                 Ok(Some(parse_line(&line_str)))
             }
             None => {
-                // No complete line yet, need more data
+                // No complete line yet, remember how far we scanned
+                self.scanned_up_to = src.len();
                 Ok(None)
             }
         }
