@@ -124,10 +124,12 @@ impl EventStreamState {
 }
 
 /// Error thrown while parsing an event line
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum EventStreamError<E> {
     /// Source stream is not valid UTF8
     Utf8(FromUtf8Error),
+    /// Source stream is not a valid EventStream
+    Parser(nom::error::Error<String>),
     /// Underlying source stream error
     Transport(E),
 }
@@ -145,6 +147,7 @@ where
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Utf8(err) => write!(f, "UTF8 error: {}", err),
+            Self::Parser(ref err) => write!(f, "Parse error: {}", err),
             Self::Transport(err) => write!(f, "Transport error: {}", err),
         }
     }
