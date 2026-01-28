@@ -1,118 +1,167 @@
-use nom::branch::alt;
-use nom::bytes::streaming::{tag, take_while, take_while1, take_while_m_n};
-use nom::combinator::opt;
-use nom::sequence::{preceded, terminated, tuple};
-use nom::IResult;
-
-/// ; ABNF definition from HTML spec
+/// SSE line types according to the HTML spec:
 ///
 /// stream        = [ bom ] *event
 /// event         = *( comment / field ) end-of-line
 /// comment       = colon *any-char end-of-line
 /// field         = 1*name-char [ colon [ space ] *any-char ] end-of-line
-/// end-of-line   = ( cr lf / cr / lf )
-///
-/// ; characters
-/// lf            = %x000A ; U+000A LINE FEED (LF)
-/// cr            = %x000D ; U+000D CARRIAGE RETURN (CR)
-/// space         = %x0020 ; U+0020 SPACE
-/// colon         = %x003A ; U+003A COLON (:)
-/// bom           = %xFEFF ; U+FEFF BYTE ORDER MARK
-/// name-char     = %x0000-0009 / %x000B-000C / %x000E-0039 / %x003B-10FFFF
-///                 ; a scalar value other than U+000A LINE FEED (LF), U+000D CARRIAGE RETURN (CR), or U+003A COLON (:)
-/// any-char      = %x0000-0009 / %x000B-000C / %x000E-10FFFF
-///                 ; a scalar value other than U+000A LINE FEED (LF) or U+000D CARRIAGE RETURN (CR)
-
-#[derive(Debug)]
-pub enum RawEventLine<'a> {
-    Comment(&'a str),
-    Field(&'a str, Option<&'a str>),
+#[derive(Debug, PartialEq)]
+pub enum SseLine {
+    /// A comment line (starts with ':')
+    Comment(String),
+    /// A field line with name and optional value
+    Field { name: String, value: Option<String> },
+    /// An empty line (event delimiter)
     Empty,
 }
 
+/// Check if a character is a valid name character per SSE spec.
+/// Name chars are any scalar value except LF, CR, or COLON.
+#[inline]
+fn is_name_char(c: char) -> bool {
+    !matches!(c, '\n' | '\r' | ':')
+}
+
+/// Check if the character is a line feed
 #[inline]
 pub fn is_lf(c: char) -> bool {
-    c == '\u{000A}'
+    c == '\n'
 }
 
-#[inline]
-pub fn is_cr(c: char) -> bool {
-    c == '\u{000D}'
+/// Parse a complete line (without line ending) into an SseLine.
+pub fn parse_line(line: &str) -> SseLine {
+    if line.is_empty() {
+        return SseLine::Empty;
+    }
+
+    // Comment: starts with ':'
+    if line.starts_with(':') {
+        return SseLine::Comment(line[1..].to_string());
+    }
+
+    // Field: name[:[ ]value]
+    // Find the colon separator
+    if let Some(colon_pos) = line.find(':') {
+        let name = &line[..colon_pos];
+
+        // Validate that name only contains valid name chars
+        if !name.is_empty() && name.chars().all(is_name_char) {
+            let value_start = colon_pos + 1;
+            let value = if line.len() > value_start {
+                // Skip optional single space after colon
+                if line.as_bytes().get(value_start) == Some(&b' ') {
+                    &line[value_start + 1..]
+                } else {
+                    &line[value_start..]
+                }
+            } else {
+                ""
+            };
+            return SseLine::Field {
+                name: name.to_string(),
+                value: Some(value.to_string()),
+            };
+        }
+    }
+
+    // Field without colon (just a name)
+    if line.chars().all(is_name_char) {
+        return SseLine::Field {
+            name: line.to_string(),
+            value: None,
+        };
+    }
+
+    // Invalid line - treat as field with empty name (will be ignored by EventBuilder)
+    SseLine::Field {
+        name: String::new(),
+        value: None,
+    }
 }
 
-#[inline]
-pub fn is_space(c: char) -> bool {
-    c == '\u{0020}'
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[inline]
-pub fn is_colon(c: char) -> bool {
-    c == '\u{003A}'
-}
+    #[test]
+    fn parse_empty_line() {
+        assert_eq!(parse_line(""), SseLine::Empty);
+    }
 
-#[inline]
-pub fn is_bom(c: char) -> bool {
-    c == '\u{feff}'
-}
+    #[test]
+    fn parse_comment() {
+        // Per SSE spec, comment includes everything after the colon (including leading space)
+        assert_eq!(
+            parse_line(": this is a comment"),
+            SseLine::Comment(" this is a comment".to_string())
+        );
+        assert_eq!(parse_line(":"), SseLine::Comment(String::new()));
+    }
 
-#[inline]
-pub fn is_name_char(c: char) -> bool {
-    matches!(c, '\u{0000}'..='\u{0009}'
-        | '\u{000B}'..='\u{000C}'
-        | '\u{000E}'..='\u{0039}'
-        | '\u{003B}'..='\u{10FFFF}')
-}
+    #[test]
+    fn parse_field_with_value() {
+        assert_eq!(
+            parse_line("data: hello"),
+            SseLine::Field {
+                name: "data".to_string(),
+                value: Some("hello".to_string())
+            }
+        );
+    }
 
-#[inline]
-pub fn is_any_char(c: char) -> bool {
-    matches!(c, '\u{0000}'..='\u{0009}'
-        | '\u{000B}'..='\u{000C}'
-        | '\u{000E}'..='\u{10FFFF}')
-}
+    #[test]
+    fn parse_field_with_value_no_space() {
+        assert_eq!(
+            parse_line("data:hello"),
+            SseLine::Field {
+                name: "data".to_string(),
+                value: Some("hello".to_string())
+            }
+        );
+    }
 
-#[inline]
-fn crlf(input: &str) -> IResult<&str, &str> {
-    tag("\u{000D}\u{000A}")(input)
-}
+    #[test]
+    fn parse_field_with_empty_value() {
+        assert_eq!(
+            parse_line("data:"),
+            SseLine::Field {
+                name: "data".to_string(),
+                value: Some(String::new())
+            }
+        );
+    }
 
-#[inline]
-fn end_of_line(input: &str) -> IResult<&str, &str> {
-    alt((
-        crlf,
-        take_while_m_n(1, 1, is_cr),
-        take_while_m_n(1, 1, is_lf),
-    ))(input)
-}
+    #[test]
+    fn parse_field_with_leading_space_preserved() {
+        // Only ONE space after colon is stripped
+        assert_eq!(
+            parse_line("data:  two spaces"),
+            SseLine::Field {
+                name: "data".to_string(),
+                value: Some(" two spaces".to_string())
+            }
+        );
+    }
 
-#[inline]
-fn comment(input: &str) -> IResult<&str, RawEventLine> {
-    preceded(
-        take_while_m_n(1, 1, is_colon),
-        terminated(take_while(is_any_char), end_of_line),
-    )(input)
-    .map(|(input, comment)| (input, RawEventLine::Comment(comment)))
-}
+    #[test]
+    fn parse_field_without_value() {
+        assert_eq!(
+            parse_line("data"),
+            SseLine::Field {
+                name: "data".to_string(),
+                value: None
+            }
+        );
+    }
 
-#[inline]
-fn field(input: &str) -> IResult<&str, RawEventLine> {
-    terminated(
-        tuple((
-            take_while1(is_name_char),
-            opt(preceded(
-                take_while_m_n(1, 1, is_colon),
-                preceded(opt(take_while_m_n(1, 1, is_space)), take_while(is_any_char)),
-            )),
-        )),
-        end_of_line,
-    )(input)
-    .map(|(input, (field, data))| (input, RawEventLine::Field(field, data)))
-}
+    #[test]
+    fn parse_field_with_colon_in_value() {
+        assert_eq!(
+            parse_line("data: hello:world"),
+            SseLine::Field {
+                name: "data".to_string(),
+                value: Some("hello:world".to_string())
+            }
+        );
+    }
 
-#[inline]
-fn empty(input: &str) -> IResult<&str, RawEventLine> {
-    end_of_line(input).map(|(i, _)| (i, RawEventLine::Empty))
-}
-
-pub fn line(input: &str) -> IResult<&str, RawEventLine> {
-    alt((comment, field, empty))(input)
 }

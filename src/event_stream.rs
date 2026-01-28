@@ -1,19 +1,16 @@
-#[cfg(not(feature = "std"))]
-use alloc::string::{FromUtf8Error, String, ToString};
-
-#[cfg(feature = "std")]
 use std::string::FromUtf8Error;
 
-use crate::event::Event;
-use crate::parser::{is_bom, is_lf, line, RawEventLine};
-use crate::utf8_stream::{Utf8Stream, Utf8StreamError};
 use core::fmt;
 use core::pin::Pin;
 use core::time::Duration;
 use futures_core::stream::Stream;
 use futures_core::task::{Context, Poll};
-use nom::error::Error as NomError;
 use pin_project_lite::pin_project;
+use tokio_util::codec::Decoder;
+
+use crate::codec::{SseCodec, SseCodecError};
+use crate::event::Event;
+use crate::parser::{is_lf, SseLine};
 
 #[derive(Default, Debug)]
 struct EventBuilder {
@@ -42,11 +39,11 @@ impl EventBuilder {
     ///
     /// -> Otherwise
     ///    The field is ignored.
-    fn add(&mut self, line: RawEventLine) {
+    fn add(&mut self, line: SseLine) {
         match line {
-            RawEventLine::Field(field, val) => {
-                let val = val.unwrap_or("");
-                match field {
+            SseLine::Field { name, value } => {
+                let val = value.as_deref().unwrap_or("");
+                match name.as_str() {
                     "event" => {
                         self.event.event = val.to_string();
                     }
@@ -67,8 +64,8 @@ impl EventBuilder {
                     _ => {}
                 }
             }
-            RawEventLine::Comment(_) => {}
-            RawEventLine::Empty => self.is_complete = true,
+            SseLine::Comment(_) => {}
+            SseLine::Empty => self.is_complete = true,
         }
     }
 
@@ -124,32 +121,66 @@ impl EventStreamState {
     fn is_terminated(self) -> bool {
         matches!(self, Self::Terminated)
     }
-    fn is_started(self) -> bool {
-        matches!(self, Self::Started)
+}
+
+/// Error thrown while parsing an event line
+#[derive(Debug)]
+pub enum EventStreamError<E> {
+    /// Source stream is not valid UTF8
+    Utf8(FromUtf8Error),
+    /// Underlying source stream error
+    Transport(E),
+}
+
+impl<E> From<FromUtf8Error> for EventStreamError<E> {
+    fn from(err: FromUtf8Error) -> Self {
+        Self::Utf8(err)
     }
 }
 
-pin_project! {
-/// A Stream of events
-pub struct EventStream<S> {
-    #[pin]
-    stream: Utf8Stream<S>,
-    buffer: String,
-    builder: EventBuilder,
-    state: EventStreamState,
-    last_event_id: String,
-}
+impl<E> fmt::Display for EventStreamError<E>
+where
+    E: fmt::Display,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Utf8(err) => write!(f, "UTF8 error: {}", err),
+            Self::Transport(err) => write!(f, "Transport error: {}", err),
+        }
+    }
 }
 
-impl<S> EventStream<S> {
+impl<E> std::error::Error for EventStreamError<E> where E: fmt::Display + fmt::Debug + Send + Sync {}
+
+pin_project! {
+    /// A Stream of events
+    pub struct EventStream<S> {
+        #[pin]
+        stream: S,
+        buffer: bytes::BytesMut,
+        codec: SseCodec,
+        builder: EventBuilder,
+        state: EventStreamState,
+        last_event_id: String,
+        bom_checked: bool,
+    }
+}
+
+impl<S, B, E> EventStream<S>
+where
+    S: Stream<Item = Result<B, E>>,
+    B: AsRef<[u8]>,
+{
     /// Initialize the EventStream with a Stream
     pub fn new(stream: S) -> Self {
         Self {
-            stream: Utf8Stream::new(stream),
-            buffer: String::new(),
+            stream,
+            buffer: bytes::BytesMut::new(),
+            codec: SseCodec::new(),
             builder: EventBuilder::default(),
             state: EventStreamState::NotStarted,
             last_event_id: String::new(),
+            bom_checked: false,
         }
     }
 
@@ -165,74 +196,6 @@ impl<S> EventStream<S> {
     }
 }
 
-/// Error thrown while parsing an event line
-#[derive(Debug, PartialEq)]
-pub enum EventStreamError<E> {
-    /// Source stream is not valid UTF8
-    Utf8(FromUtf8Error),
-    /// Source stream is not a valid EventStream
-    Parser(NomError<String>),
-    /// Underlying source stream error
-    Transport(E),
-}
-
-impl<E> From<Utf8StreamError<E>> for EventStreamError<E> {
-    fn from(err: Utf8StreamError<E>) -> Self {
-        match err {
-            Utf8StreamError::Utf8(err) => Self::Utf8(err),
-            Utf8StreamError::Transport(err) => Self::Transport(err),
-        }
-    }
-}
-
-impl<E> From<NomError<&str>> for EventStreamError<E> {
-    fn from(err: NomError<&str>) -> Self {
-        EventStreamError::Parser(NomError::new(err.input.to_string(), err.code))
-    }
-}
-
-impl<E> fmt::Display for EventStreamError<E>
-where
-    E: fmt::Display,
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Utf8(err) => f.write_fmt(format_args!("UTF8 error: {}", err)),
-            Self::Parser(err) => f.write_fmt(format_args!("Parse error: {}", err)),
-            Self::Transport(err) => f.write_fmt(format_args!("Transport error: {}", err)),
-        }
-    }
-}
-
-#[cfg(feature = "std")]
-impl<E> std::error::Error for EventStreamError<E> where E: fmt::Display + fmt::Debug + Send + Sync {}
-
-fn parse_event<E>(
-    buffer: &mut String,
-    builder: &mut EventBuilder,
-) -> Result<Option<Event>, EventStreamError<E>> {
-    if buffer.is_empty() {
-        return Ok(None);
-    }
-    loop {
-        match line(buffer.as_ref()) {
-            Ok((rem, next_line)) => {
-                builder.add(next_line);
-                let consumed = buffer.len() - rem.len();
-                let rem = buffer.split_off(consumed);
-                *buffer = rem;
-                if builder.is_complete {
-                    if let Some(event) = builder.dispatch() {
-                        return Ok(Some(event));
-                    }
-                }
-            }
-            Err(nom::Err::Incomplete(_)) => return Ok(None),
-            Err(nom::Err::Error(err)) | Err(nom::Err::Failure(err)) => return Err(err.into()),
-        }
-    }
-}
-
 impl<S, B, E> Stream for EventStream<S>
 where
     S: Stream<Item = Result<B, E>>,
@@ -243,55 +206,119 @@ where
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Option<Self::Item>> {
         let mut this = self.project();
 
-        match parse_event(this.buffer, this.builder) {
-            Ok(Some(event)) => {
-                *this.last_event_id = event.id.clone();
-                return Poll::Ready(Some(Ok(event)));
-            }
-            Err(err) => return Poll::Ready(Some(Err(err))),
-            _ => {}
-        }
-
         if this.state.is_terminated() {
             return Poll::Ready(None);
         }
 
         loop {
-            match this.stream.as_mut().poll_next(cx) {
-                Poll::Ready(Some(Ok(string))) => {
-                    if string.is_empty() {
-                        continue;
-                    }
-
-                    let slice = if this.state.is_started() {
-                        &string
+            // Try to decode from existing buffer
+            match this.codec.decode(this.buffer) {
+                Ok(Some(line)) => {
+                    // Handle BOM on first line
+                    let line = if !*this.bom_checked {
+                        *this.bom_checked = true;
+                        strip_bom_from_line(line)
                     } else {
-                        *this.state = EventStreamState::Started;
-                        if is_bom(string.chars().next().unwrap()) {
-                            &string[1..]
-                        } else {
-                            &string
-                        }
+                        line
                     };
-                    this.buffer.push_str(slice);
 
-                    match parse_event(this.buffer, this.builder) {
-                        Ok(Some(event)) => {
+                    this.builder.add(line);
+                    if this.builder.is_complete {
+                        if let Some(event) = this.builder.dispatch() {
                             *this.last_event_id = event.id.clone();
                             return Poll::Ready(Some(Ok(event)));
                         }
-                        Err(err) => return Poll::Ready(Some(Err(err))),
-                        _ => {}
                     }
+                    continue;
                 }
-                Poll::Ready(Some(Err(err))) => return Poll::Ready(Some(Err(err.into()))),
-                Poll::Ready(None) => {
+                Ok(None) => {
+                    // Need more data
+                }
+                Err(SseCodecError::Utf8(e)) => {
+                    return Poll::Ready(Some(Err(EventStreamError::Utf8(e))));
+                }
+                Err(SseCodecError::Io(_)) => {
+                    // IO errors shouldn't happen with BytesMut, but handle gracefully
                     *this.state = EventStreamState::Terminated;
                     return Poll::Ready(None);
+                }
+            }
+
+            // Poll for more data
+            match this.stream.as_mut().poll_next(cx) {
+                Poll::Ready(Some(Ok(bytes))) => {
+                    let bytes = bytes.as_ref();
+                    if !bytes.is_empty() {
+                        this.buffer.extend_from_slice(bytes);
+                        *this.state = EventStreamState::Started;
+                    }
+                    continue;
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    return Poll::Ready(Some(Err(EventStreamError::Transport(err))));
+                }
+                Poll::Ready(None) => {
+                    // Stream ended, try to get any final line
+                    match this.codec.decode_eof(this.buffer) {
+                        Ok(Some(line)) => {
+                            let line = if !*this.bom_checked {
+                                *this.bom_checked = true;
+                                strip_bom_from_line(line)
+                            } else {
+                                line
+                            };
+
+                            this.builder.add(line);
+                            if this.builder.is_complete {
+                                *this.state = EventStreamState::Terminated;
+                                if let Some(event) = this.builder.dispatch() {
+                                    *this.last_event_id = event.id.clone();
+                                    return Poll::Ready(Some(Ok(event)));
+                                }
+                            }
+                            continue;
+                        }
+                        Ok(None) => {
+                            *this.state = EventStreamState::Terminated;
+                            return Poll::Ready(None);
+                        }
+                        Err(SseCodecError::Utf8(e)) => {
+                            *this.state = EventStreamState::Terminated;
+                            return Poll::Ready(Some(Err(EventStreamError::Utf8(e))));
+                        }
+                        Err(SseCodecError::Io(_)) => {
+                            *this.state = EventStreamState::Terminated;
+                            return Poll::Ready(None);
+                        }
+                    }
                 }
                 Poll::Pending => return Poll::Pending,
             }
         }
+    }
+}
+
+/// Strip BOM from the first line if present
+fn strip_bom_from_line(line: SseLine) -> SseLine {
+    match line {
+        SseLine::Comment(s) => {
+            if let Some(rest) = s.strip_prefix('\u{feff}') {
+                SseLine::Comment(rest.to_string())
+            } else {
+                SseLine::Comment(s)
+            }
+        }
+        SseLine::Field { name, value } => {
+            if let Some(rest) = name.strip_prefix('\u{feff}') {
+                SseLine::Field {
+                    name: rest.to_string(),
+                    value,
+                }
+            } else {
+                SseLine::Field { name, value }
+            }
+        }
+        SseLine::Empty => SseLine::Empty,
     }
 }
 
@@ -564,7 +591,6 @@ data: test
     #[tokio::test]
     async fn large_data_field_slow_delivery() {
         use core::task::Poll;
-        use futures::task::noop_waker_ref;
         use std::collections::VecDeque;
         use std::pin::Pin;
 
@@ -619,14 +645,87 @@ data: test
             pending_count: 0,
         };
 
-        let events: Vec<Event> = EventStream::new(stream)
-            .try_collect()
-            .await
-            .unwrap();
+        let events: Vec<Event> = EventStream::new(stream).try_collect().await.unwrap();
 
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event, "message");
         assert_eq!(events[0].data.len(), DATA_SIZE);
         assert_eq!(events[0].data, expected_data);
+    }
+
+    #[tokio::test]
+    async fn crlf_line_endings() {
+        assert_eq!(
+            EventStream::new(futures::stream::iter(vec![Ok::<_, ()>(
+                "data: Hello\r\n\r\n"
+            )]))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap(),
+            vec![Event {
+                event: "message".to_string(),
+                data: "Hello".to_string(),
+                ..Default::default()
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn cr_only_line_endings() {
+        assert_eq!(
+            EventStream::new(futures::stream::iter(vec![Ok::<_, ()>("data: Hello\r\r")]))
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap(),
+            vec![Event {
+                event: "message".to_string(),
+                data: "Hello".to_string(),
+                ..Default::default()
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_line_endings() {
+        assert_eq!(
+            EventStream::new(futures::stream::iter(vec![Ok::<_, ()>(
+                "data: a\ndata: b\r\ndata: c\r\r\n"
+            )]))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap(),
+            vec![Event {
+                event: "message".to_string(),
+                data: "a\nb\nc".to_string(),
+                ..Default::default()
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_stream() {
+        // Invalid UTF-8: 240, 159 is an incomplete 4-byte sequence (start of emoji)
+        let results: Vec<_> = EventStream::new(futures::stream::iter(vec![
+            Ok::<_, ()>(vec![240u8, 159]),
+        ]))
+        .collect()
+        .await;
+
+        // Should get a UTF-8 error when stream ends with incomplete sequence
+        assert_eq!(results.len(), 1);
+        assert!(matches!(results[0], Err(EventStreamError::Utf8(_))));
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_mid_stream() {
+        // Invalid UTF-8 sequence (0xFF is never valid in UTF-8)
+        let results: Vec<_> = EventStream::new(futures::stream::iter(vec![
+            Ok::<_, ()>(vec![0xFFu8, b'\n']),
+        ]))
+        .collect()
+        .await;
+
+        assert_eq!(results.len(), 1);
+        assert!(matches!(results[0], Err(EventStreamError::Utf8(_))));
     }
 }

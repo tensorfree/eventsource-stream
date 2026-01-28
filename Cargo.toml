@@ -11,16 +11,13 @@ documentation = "https://docs.rs/eventsource-stream/"
 repository = "https://github.com/jpopesculian/eventsource-stream"
 description = "A basic building block for building an Eventsource from a Stream of bytes"
 keywords = ["sse", "eventsource", "stream", "parse", "event"]
-categories = ["web-programming::http-client", "no-std", "parsing", "asynchronous"]
-
-[features]
-default = ["std"]
-std = ["futures-core/std", "nom/std"]
+categories = ["web-programming::http-client", "parsing", "asynchronous"]
 
 [dependencies]
-futures-core = { version = "0.3", default-features = false }
-nom = { version = "7.1", default-features = false }
+bytes = "1"
+futures-core = "0.3"
 pin-project-lite = "0.2.8"
+tokio-util = { version = "0.7", features = ["codec"] }
 
 [dev-dependencies]
 futures = "0.3"

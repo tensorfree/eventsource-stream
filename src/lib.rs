@@ -25,16 +25,11 @@
 //! }
 //! ```
 
-#![cfg_attr(not(feature = "std"), no_std)]
-
-#[cfg(not(feature = "std"))]
-extern crate alloc;
-
+mod codec;
 mod event;
 mod event_stream;
 mod parser;
 mod traits;
-mod utf8_stream;
 
 pub use event::Event;
 pub use event_stream::{EventStream, EventStreamError};
